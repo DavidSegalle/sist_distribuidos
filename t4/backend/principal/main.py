@@ -15,7 +15,40 @@ from pydantic import BaseModel
 from key_manager.generate_keys import KeyManager
 
 EXCHANGE = "ecommerce"
-ESTOQUE_URL = "http://localhost:8003"
+ESTOQUE_GRAPHQL_URL = "http://localhost:8003/graphql"
+
+PRODUTOS_DISPONIVEIS_QUERY = """
+query ProdutosDisponiveis {
+  produtosDisponiveis {
+    produto
+    quantidade
+  }
+}
+"""
+
+
+class EstoqueIndisponivel(Exception):
+    pass
+
+
+def consultar_estoque():
+    """Cliente GraphQL do MS Estoque: retorna os produtos disponiveis."""
+    try:
+        response = requests.post(
+            ESTOQUE_GRAPHQL_URL,
+            json={"query": PRODUTOS_DISPONIVEIS_QUERY},
+            timeout=5,
+        )
+        response.raise_for_status()
+        body = response.json()
+    except (requests.RequestException, ValueError) as e:
+        raise EstoqueIndisponivel(f"MS Estoque indisponivel: {e}")
+
+    if body.get("errors"):
+        mensagens = "; ".join(err.get("message", "?") for err in body["errors"])
+        raise EstoqueIndisponivel(f"Erro GraphQL no MS Estoque: {mensagens}")
+
+    return body["data"]["produtosDisponiveis"]
 
 PRODUCTS = [
     "Suco de Laranja", "Suco de Maçã", "Suco de Uva",
@@ -251,11 +284,9 @@ class InteresseRequest(BaseModel):
 @app.get("/produtos")
 def listar_produtos():
     try:
-        response = requests.get(f"{ESTOQUE_URL}/produtos", timeout=5)
-        response.raise_for_status()
-    except requests.RequestException:
-        raise HTTPException(status_code=503, detail="MS Estoque indisponivel")
-    return response.json()
+        return consultar_estoque()
+    except EstoqueIndisponivel as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 @app.post("/pedidos")
 async def criar_pedido(pedido: PedidoRequest):

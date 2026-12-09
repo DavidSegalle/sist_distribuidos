@@ -179,8 +179,6 @@ async def lifespan(app: FastAPI):
     yield
 
 
-# GraphQL
-
 @strawberry.type
 class Produto:
     produto: str
