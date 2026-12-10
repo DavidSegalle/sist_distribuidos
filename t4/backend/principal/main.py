@@ -79,6 +79,8 @@ class Principal:
         self.pedidos_lock = Lock()
 
         self.assinantes_pedidos: set[asyncio.Queue] = set()
+        # Uma fila por cliente inscrito na subscription de promocoes
+        self.assinantes_promocoes: set[asyncio.Queue] = set()
 
         self.connection = pika.BlockingConnection(
             pika.ConnectionParameters(host='localhost', heartbeat=0))
@@ -111,6 +113,9 @@ class Principal:
         pedido_enviado = self.consumer_channel.queue_declare(queue='', exclusive=True)
         self.pedido_enviado_queue = pedido_enviado.method.queue
 
+        promocao_gerada = self.consumer_channel.queue_declare(queue='', exclusive=True)
+        self.promocao_gerada_queue = promocao_gerada.method.queue
+
         self.consumer_channel.queue_bind(exchange=EXCHANGE, queue=self.estoque_ok_queue,
                    routing_key="pedido.estoque_ok")
         self.consumer_channel.queue_bind(exchange=EXCHANGE, queue=self.estoque_indisponivel_queue,
@@ -123,6 +128,8 @@ class Principal:
                    routing_key="pagamento.reprovado")
         self.consumer_channel.queue_bind(exchange=EXCHANGE, queue=self.pedido_enviado_queue,
                    routing_key="pedido.enviado")
+        self.consumer_channel.queue_bind(exchange=EXCHANGE, queue=self.promocao_gerada_queue,
+                   routing_key="promocao.gerada")
 
     def verify(self, body, publisher):
         info = json.loads(body)
@@ -171,6 +178,14 @@ class Principal:
         if info:
             self.update_pedido(info["id"], status=Status.enviado)
 
+    def promocao_gerada_callback(self, ch, method, properties, body):
+        info = self.verify(body, "promocoes")
+        if info:
+            promocao = json.loads(info["message"])
+            print(f" [x] Promocao {promocao['categoria']}: {promocao['mensagem']} "
+                  f"-> {promocao['destinatarios']}")
+            self.loop.call_soon_threadsafe(self.dispatch_promocao, promocao)
+
     def update_pedido(self, id, **fields):
         with self.pedidos_lock:
             pedido = self.pedidos.get(str(id))
@@ -216,6 +231,19 @@ class Principal:
     def unsubscribe(self, fila):
         self.assinantes_pedidos.discard(fila)
 
+    def dispatch_promocao(self, promocao):
+        # Roda no event loop: cada assinante filtra pelo proprio e-mail
+        for fila in self.assinantes_promocoes:
+            fila.put_nowait(dict(promocao))
+
+    def subscribe_promocoes(self):
+        fila = asyncio.Queue()
+        self.assinantes_promocoes.add(fila)
+        return fila
+
+    def unsubscribe_promocoes(self, fila):
+        self.assinantes_promocoes.discard(fila)
+
     # RABITMQ
 
     def consume(self):
@@ -231,6 +259,8 @@ class Principal:
             queue=self.pagamento_reprovado_queue, on_message_callback=self.pagamento_reprovado_callback, auto_ack=True)
         self.consumer_channel.basic_consume(
             queue=self.pedido_enviado_queue, on_message_callback=self.pedido_enviado_callback, auto_ack=True)
+        self.consumer_channel.basic_consume(
+            queue=self.promocao_gerada_queue, on_message_callback=self.promocao_gerada_callback, auto_ack=True)
         print("Started consuming")
         self.consumer_channel.start_consuming()
 
@@ -277,6 +307,12 @@ class Pedido:
     produto: str
     status: str
     url_pagamento: str | None
+
+
+@strawberry.type
+class Promocao:
+    categoria: str
+    mensagem: str
 
 
 def validar_categorias(categorias: list[str]):
@@ -338,6 +374,18 @@ class Subscription:
                 yield Pedido(**pedido)
         finally:
             principal.unsubscribe(fila)
+
+    @strawberry.subscription(description="Notifica novas promocoes das categorias em que o e-mail esta inscrito")
+    async def promocoes(self, email: str) -> AsyncGenerator[Promocao, None]:
+        fila = principal.subscribe_promocoes()
+        try:
+            while True:
+                promocao = await fila.get()
+                # MS Promocoes envia a lista de inscritos da categoria
+                if email in promocao["destinatarios"]:
+                    yield Promocao(categoria=promocao["categoria"], mensagem=promocao["mensagem"])
+        finally:
+            principal.unsubscribe_promocoes(fila)
 
 
 schema = strawberry.Schema(query=Query, mutation=Mutation, subscription=Subscription)

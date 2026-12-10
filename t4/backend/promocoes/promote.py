@@ -1,12 +1,3 @@
-import resend
-import os
-
-from dotenv import load_dotenv
-
-load_dotenv()
-
-resend.api_key = os.environ["RESEND_API_KEY"]
-
 registered_emails = {"A": [],
                      "B": [],
                      "C": []}
@@ -34,33 +25,63 @@ import threading
 import time
 import random
 
+global_key_manager = KeyManager("promocoes")
+
+
+def publish(key, id, message):
+    print(f"Publishing in {key} the message: {message}")
+    signature = global_key_manager.sign(str(id) + message)
+
+    signed_message = {"id": id, "message": message, "signature": signature}
+
+
+    connection = pika.BlockingConnection(
+        pika.ConnectionParameters(host="localhost")
+    )
+
+    channel = connection.channel()
+    channel.exchange_declare(
+        exchange="ecommerce",
+        exchange_type="direct",
+    )
+
+    channel.basic_publish(
+        exchange="ecommerce",
+        routing_key=key,
+        body=json.dumps(signed_message),
+    )
+    connection.close()
+
+
 def worker():
     def ad_maker():
         categories = ["A", "B", "C"]
         cat = random.randint(0, 2)
         category = categories[cat]
         
-        print(f"Emailing a product of category: promocao.categoria.{category}")
+        print(f"Generating a promotion of category: {category}")
 
         message = "Could not generate a promotion"
 
         if category == "A":
-            juices = ["Orange juice 20%% off", "Apple juice 15%% off", "Grape juice 10%% off"]
+            juices = ["Orange juice 20% off", "Apple juice 15% off", "Grape juice 10% off"]
             promotion_index = random.randint(0, len(juices) - 1)
             message = juices[promotion_index]
 
         elif category == "B":
-            foods = ["Arayes 15%% off", "Feijoada 40%% off", "Oniguiri 10%% off", "Lamen 20%% off"]
+            foods = ["Arayes 15% off", "Feijoada 40% off", "Oniguiri 10% off", "Lamen 20% off"]
             promotion_index = random.randint(0, len(foods) - 1)
             message = foods[promotion_index]
 
         elif category == "C":
-            drinks = ["Rum 5%% off", "Vodka 15%% off"]
+            drinks = ["Rum 5% off", "Vodka 15% off"]
             promotion_index = random.randint(0, len(drinks) - 1)
             message = drinks[promotion_index]
 
         return message, category
     
+    promocao_id = 0
+
     while True:
         time.sleep(60)
 
@@ -70,14 +91,12 @@ def worker():
         message, category = ad_maker()
         
         emails = list(registered_emails[category])
-        print(f"Sending category {category} with ad: {message} to: {emails}")
-        for email in emails:
-            r = resend.Emails.send({
-                "from": "onboarding@resend.dev",
-                "to": email,
-                "subject": f"New add, category: {category}",
-                "html": f"The ad is for: {message}"
-            })
+        print(f"Publishing category {category} with ad: {message} to: {emails}")
+        # O MS Principal entrega via GraphQL Subscription apenas aos destinatarios
+        promocao = json.dumps({"categoria": category, "mensagem": message,
+                               "destinatarios": emails})
+        publish("promocao.gerada", promocao_id, promocao)
+        promocao_id += 1
 
 t = threading.Thread(target=worker, daemon=True) # Daemon pra matar com control c
 t.start()
@@ -86,7 +105,7 @@ t.start()
 class Promote:
     def __init__(self):
 
-        self.key_manager = KeyManager()
+        self.key_manager = global_key_manager
 
         connection = pika.BlockingConnection(
         pika.ConnectionParameters(host='localhost'))

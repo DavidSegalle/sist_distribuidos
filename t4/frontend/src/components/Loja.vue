@@ -18,6 +18,12 @@ interface Pedido {
   urlPagamento: string | null
 }
 
+interface Promocao {
+  categoria: string
+  mensagem: string
+  recebidaEm: string
+}
+
 const PEDIDO_FIELDS = 'id produto status urlPagamento'
 
 const produtos = ref<Produto[]>([])
@@ -27,6 +33,7 @@ const email = ref('')
 const selecionadas = ref<string[]>([])
 const mensagem = ref('')
 const conectado = ref(false)
+const promocoes = ref<Promocao[]>([])
 
 // Pedidos cuja aba de pagamento já foi aberta
 const abertos = new Set<number>()
@@ -42,6 +49,11 @@ const wsClient = createClient({
   },
 })
 let cancelarPedidos: (() => void) | null = null
+
+// Subscription de promocoes: uma por e-mail inscrito
+let cancelarPromocoes: (() => void) | null = null
+let emailAssinado: string | null = null
+const inscritas = new Set<string>() // categorias inscritas para emailAssinado
 
 // Cliente GraphQL: toda query/mutation e um POST no mesmo endpoint
 const gql = async <T = any>(query: string, variables: Record<string, unknown> = {}): Promise<T> => {
@@ -118,6 +130,39 @@ const assinarPedidos = () => {
   )
 }
 
+const pararPromocoes = () => {
+  cancelarPromocoes?.()
+  cancelarPromocoes = null
+  emailAssinado = null
+  inscritas.clear()
+}
+
+const assinarPromocoes = (alvo: string) => {
+  if (emailAssinado === alvo) return
+  pararPromocoes() // troca de e-mail: encerra a subscription anterior
+  emailAssinado = alvo
+  cancelarPromocoes = wsClient.subscribe<{ promocoes: Omit<Promocao, 'recebidaEm'> }>(
+    {
+      query: 'subscription Promocoes($email: String!) { promocoes(email: $email) { categoria mensagem } }',
+      variables: { email: alvo },
+    },
+    {
+      next: ({ data, errors }) => {
+        if (errors?.length) {
+          mensagem.value = `Erro na subscription: ${errors.map((e) => e.message).join('; ')}`
+          return
+        }
+        if (!data) return
+        const recebidaEm = new Date().toLocaleTimeString()
+        promocoes.value.unshift({ ...data.promocoes, recebidaEm })
+        mensagem.value = `Nova promoção (${data.promocoes.categoria}): ${data.promocoes.mensagem}`
+      },
+      error: (err) => console.error('Subscription de promocoes falhou', err),
+      complete: () => {},
+    },
+  )
+}
+
 const interesse = async (acao: 'registrar' | 'cancelar') => {
   if (!email.value || selecionadas.value.length === 0) {
     mensagem.value = 'Informe o e-mail e ao menos uma categoria'
@@ -132,6 +177,15 @@ const interesse = async (acao: 'registrar' | 'cancelar') => {
       { email: email.value, categorias: selecionadas.value },
     )
     mensagem.value = acao === 'registrar' ? 'Interesse registrado' : 'Interesse cancelado'
+
+    if (acao === 'registrar') {
+      assinarPromocoes(email.value)
+      selecionadas.value.forEach((c) => inscritas.add(c))
+    } else if (emailAssinado === email.value) {
+      selecionadas.value.forEach((c) => inscritas.delete(c))
+      // Sem nenhuma categoria inscrita, nao ha mais promocoes a receber
+      if (inscritas.size === 0) pararPromocoes()
+    }
   } catch (err) {
     mensagem.value = `Erro: ${(err as Error).message}`
   }
@@ -155,6 +209,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   cancelarPedidos?.()
+  pararPromocoes()
   wsClient.dispose()
 })
 </script>
@@ -208,6 +263,17 @@ onUnmounted(() => {
         <button @click="interesse('registrar')">Inscrever</button>
         <button @click="interesse('cancelar')">Cancelar inscrição</button>
       </div>
+
+      <h3>Promoções recebidas</h3>
+      <table>
+        <tr><th>Hora</th><th>Categoria</th><th>Promoção</th></tr>
+        <tr v-for="(p, i) in promocoes" :key="i">
+          <td>{{ p.recebidaEm }}</td>
+          <td>{{ p.categoria }}</td>
+          <td>{{ p.mensagem }}</td>
+        </tr>
+        <tr v-if="promocoes.length === 0"><td colspan="3">Nenhuma promoção recebida</td></tr>
+      </table>
     </section>
   </div>
 </template>
