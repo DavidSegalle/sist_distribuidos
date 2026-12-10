@@ -7,10 +7,11 @@ from contextlib import asynccontextmanager
 import os
 
 import requests
-from fastapi import FastAPI, HTTPException
+import strawberry
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.sse import EventSourceResponse, ServerSentEvent
-from pydantic import BaseModel
+from strawberry.fastapi import GraphQLRouter
 
 from key_manager.generate_keys import KeyManager
 
@@ -262,6 +263,72 @@ async def lifespan(app: FastAPI):
     yield
 
 
+# GraphQL
+
+@strawberry.type
+class Produto:
+    produto: str
+    quantidade: int
+
+
+@strawberry.type
+class Pedido:
+    id: int
+    produto: str
+    status: str
+    url_pagamento: str | None
+
+
+def validar_categorias(categorias: list[str]):
+    invalidas = [c for c in categorias if c not in CATEGORIAS]
+    if invalidas:
+        raise ValueError(f"Categorias inválidas: {invalidas}")
+
+
+def publicar_interesse(acao: str, email: str, categorias: list[str]):
+    message = json.dumps({"acao": acao, "email": email, "categorias": categorias})
+    principal.publish("interesse.promocao", email, message)
+
+
+@strawberry.type
+class Query:
+    @strawberry.field(description="Produtos disponiveis em estoque")
+    async def produtos(self) -> list[Produto]:
+        produtos = await asyncio.to_thread(consultar_estoque)
+        return [Produto(**p) for p in produtos]
+
+    @strawberry.field(description="Pedidos ja criados")
+    def pedidos(self) -> list[Pedido]:
+        return [Pedido(**p) for p in principal.listar_pedidos()]
+
+    @strawberry.field(description="Categorias de promocao disponiveis")
+    def categorias(self) -> list[str]:
+        return CATEGORIAS
+
+
+@strawberry.type
+class Mutation:
+    @strawberry.mutation(description="Cria um pedido e publica pedido.criado")
+    def criar_pedido(self, produto: str) -> Pedido:
+        if produto not in PRODUCTS:
+            raise ValueError("Produto não existe")
+        return Pedido(**principal.criar_pedido(produto))
+
+    @strawberry.mutation(description="Registra interesse em promocoes das categorias")
+    def registrar_interesse(self, email: str, categorias: list[str]) -> bool:
+        validar_categorias(categorias)
+        publicar_interesse("registrar", email, categorias)
+        return True
+
+    @strawberry.mutation(description="Cancela interesse em promocoes das categorias")
+    def cancelar_interesse(self, email: str, categorias: list[str]) -> bool:
+        validar_categorias(categorias)
+        publicar_interesse("cancelar", email, categorias)
+        return True
+
+
+schema = strawberry.Schema(query=Query, mutation=Mutation)
+
 app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
@@ -272,32 +339,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-class PedidoRequest(BaseModel):
-    produto: str
-
-class InteresseRequest(BaseModel):
-    email: str
-    categorias: list[str]
+app.include_router(GraphQLRouter(schema), prefix="/graphql")
 
 
-@app.get("/produtos")
-def listar_produtos():
-    try:
-        return consultar_estoque()
-    except EstoqueIndisponivel as e:
-        raise HTTPException(status_code=503, detail=str(e))
-
-@app.post("/pedidos")
-async def criar_pedido(pedido: PedidoRequest):
-    if pedido.produto not in PRODUCTS:
-        raise HTTPException(status_code=404, detail="Produto não existe")
-    return principal.criar_pedido(pedido.produto)
-
-@app.get("/pedidos")
-async def listar_pedidos():
-    return principal.listar_pedidos()
-
+# SSE: substituido por GraphQL Subscription no item 4
 @app.get("/eventos", response_class=EventSourceResponse)
 async def eventos():
     queue = principal.subscribe()
@@ -307,25 +352,3 @@ async def eventos():
             yield ServerSentEvent(data=pedido, event="pedido")
     finally:
         principal.unsubscribe(queue)
-
-@app.get("/categorias")
-async def listar_categorias():
-    return CATEGORIAS
-
-@app.post("/interesses")
-async def criar_interesse(interesse: InteresseRequest):
-    categorias_invalidas = [c for c in interesse.categorias if c not in CATEGORIAS]
-    if categorias_invalidas:
-        raise HTTPException(status_code=400, detail=f"Categorias inválidas: {categorias_invalidas}")
-
-    message = json.dumps({"acao": "registrar", "email": interesse.email,
-                          "categorias": interesse.categorias})
-    principal.publish("interesse.promocao", interesse.email, message)
-    return {"ok": True}
-
-@app.delete("/interesses")
-async def cancelar_interesse(interesse: InteresseRequest):
-    message = json.dumps({"acao": "cancelar", "email": interesse.email,
-                          "categorias": interesse.categorias})
-    principal.publish("interesse.promocao", interesse.email, message)
-    return {"ok": True}

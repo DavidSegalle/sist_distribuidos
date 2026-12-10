@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 
 const API_BASE_URL = 'http://localhost:8000'
+const GRAPHQL_URL = `${API_BASE_URL}/graphql`
 
 interface Produto {
   produto: string
@@ -12,8 +13,10 @@ interface Pedido {
   id: number
   produto: string
   status: string
-  url_pagamento: string | null
+  urlPagamento: string | null
 }
+
+const PEDIDO_FIELDS = 'id produto status urlPagamento'
 
 const produtos = ref<Produto[]>([])
 const pedidos = ref<Pedido[]>([])
@@ -27,19 +30,24 @@ const conectado = ref(false)
 const abertos = new Set<number>()
 let eventos: EventSource | null = null
 
-const api = async (path: string, options: RequestInit = {}) => {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+// Cliente GraphQL: toda query/mutation e um POST no mesmo endpoint
+const gql = async <T = any>(query: string, variables: Record<string, unknown> = {}): Promise<T> => {
+  const response = await fetch(GRAPHQL_URL, {
+    method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    ...options,
+    body: JSON.stringify({ query, variables }),
   })
-  const data = await response.json()
-  if (!response.ok) throw new Error(data.detail ?? 'Erro na requisição')
-  return data
+  const body = await response.json()
+  // Erros de GraphQL chegam com HTTP 200, no campo "errors"
+  if (body.errors?.length) throw new Error(body.errors.map((e: any) => e.message).join('; '))
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  return body.data
 }
 
 const carregarProdutos = async () => {
   try {
-    produtos.value = await api('/produtos')
+    const data = await gql<{ produtos: Produto[] }>('query { produtos { produto quantidade } }')
+    produtos.value = data.produtos
   } catch (err) {
     mensagem.value = `Erro ao listar produtos: ${(err as Error).message}`
   }
@@ -47,10 +55,11 @@ const carregarProdutos = async () => {
 
 const comprar = async (produto: string) => {
   try {
-    const pedido: Pedido = await api('/pedidos', {
-      method: 'POST',
-      body: JSON.stringify({ produto }),
-    })
+    const data = await gql<{ criarPedido: Pedido }>(
+      `mutation CriarPedido($produto: String!) { criarPedido(produto: $produto) { ${PEDIDO_FIELDS} } }`,
+      { produto },
+    )
+    const pedido = data.criarPedido
     atualizarPedido(pedido)
     mensagem.value = `Pedido #${pedido.id} criado`
   } catch (err) {
@@ -59,9 +68,9 @@ const comprar = async (produto: string) => {
 }
 
 const abrirPagamento = (pedido: Pedido) => {
-  if (!pedido.url_pagamento) return
+  if (!pedido.urlPagamento) return
   abertos.add(pedido.id)
-  window.open(pedido.url_pagamento, '_blank')
+  window.open(pedido.urlPagamento, '_blank')
 }
 
 const atualizarPedido = (pedido: Pedido) => {
@@ -75,26 +84,31 @@ const conectarSSE = () => {
   eventos.onopen = () => (conectado.value = true)
   eventos.onerror = () => (conectado.value = false)
   eventos.addEventListener('pedido', (e) => {
-    const pedido: Pedido = JSON.parse((e as MessageEvent).data)
+    // O SSE ainda envia o formato antigo (url_pagamento); sera trocado por GraphQL Subscription
+    const { url_pagamento, ...resto } = JSON.parse((e as MessageEvent).data)
+    const pedido: Pedido = { ...resto, urlPagamento: url_pagamento }
     atualizarPedido(pedido)
     mensagem.value = `Pedido #${pedido.id}: ${pedido.status}`
     // Ao receber a URL do checkout, abre o pagamento em nova aba
-    if (pedido.url_pagamento && !abertos.has(pedido.id)) abrirPagamento(pedido)
+    if (pedido.urlPagamento && !abertos.has(pedido.id)) abrirPagamento(pedido)
     carregarProdutos()
   })
 }
 
-const interesse = async (method: 'POST' | 'DELETE') => {
+const interesse = async (acao: 'registrar' | 'cancelar') => {
   if (!email.value || selecionadas.value.length === 0) {
     mensagem.value = 'Informe o e-mail e ao menos uma categoria'
     return
   }
   try {
-    await api('/interesses', {
-      method,
-      body: JSON.stringify({ email: email.value, categorias: selecionadas.value }),
-    })
-    mensagem.value = method === 'POST' ? 'Interesse registrado' : 'Interesse cancelado'
+    const mutation = acao === 'registrar' ? 'registrarInteresse' : 'cancelarInteresse'
+    await gql(
+      `mutation Interesse($email: String!, $categorias: [String!]!) {
+        ${mutation}(email: $email, categorias: $categorias)
+      }`,
+      { email: email.value, categorias: selecionadas.value },
+    )
+    mensagem.value = acao === 'registrar' ? 'Interesse registrado' : 'Interesse cancelado'
   } catch (err) {
     mensagem.value = `Erro: ${(err as Error).message}`
   }
@@ -104,9 +118,13 @@ onMounted(async () => {
   conectarSSE()
   carregarProdutos()
   try {
-    pedidos.value = await api('/pedidos')
-    pedidos.value.forEach((p) => p.url_pagamento && abertos.add(p.id))
-    categorias.value = await api('/categorias')
+    // Uma unica query traz o estado inicial da tela
+    const data = await gql<{ pedidos: Pedido[]; categorias: string[] }>(
+      `query EstadoInicial { pedidos { ${PEDIDO_FIELDS} } categorias }`,
+    )
+    pedidos.value = data.pedidos
+    pedidos.value.forEach((p) => p.urlPagamento && abertos.add(p.id))
+    categorias.value = data.categorias
   } catch (err) {
     mensagem.value = `Erro ao conectar no gateway: ${(err as Error).message}`
   }
@@ -145,7 +163,7 @@ onUnmounted(() => eventos?.close())
           <td>{{ p.produto }}</td>
           <td>{{ p.status }}</td>
           <td>
-            <button v-if="p.url_pagamento && p.status === 'Estoque confirmado'" @click="abrirPagamento(p)">
+            <button v-if="p.urlPagamento && p.status === 'Estoque confirmado'" @click="abrirPagamento(p)">
               Pagar
             </button>
           </td>
@@ -161,8 +179,8 @@ onUnmounted(() => eventos?.close())
         <input v-model="selecionadas" type="checkbox" :value="c" /> {{ c }}
       </label>
       <div>
-        <button @click="interesse('POST')">Inscrever</button>
-        <button @click="interesse('DELETE')">Cancelar inscrição</button>
+        <button @click="interesse('registrar')">Inscrever</button>
+        <button @click="interesse('cancelar')">Cancelar inscrição</button>
       </div>
     </section>
   </div>
