@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
+import { createClient } from 'graphql-ws'
 
 const API_BASE_URL = 'http://localhost:8000'
 const GRAPHQL_URL = `${API_BASE_URL}/graphql`
+const GRAPHQL_WS_URL = GRAPHQL_URL.replace(/^http/, 'ws')
 
 interface Produto {
   produto: string
@@ -28,7 +30,18 @@ const conectado = ref(false)
 
 // Pedidos cuja aba de pagamento já foi aberta
 const abertos = new Set<number>()
-let eventos: EventSource | null = null
+
+// Cliente WebSocket (protocolo graphql-transport-ws) para as Subscriptions
+const wsClient = createClient({
+  url: GRAPHQL_WS_URL,
+  retryAttempts: Infinity, // reconecta se o MS Principal reiniciar
+  shouldRetry: () => true,
+  on: {
+    connected: () => (conectado.value = true),
+    closed: () => (conectado.value = false),
+  },
+})
+let cancelarPedidos: (() => void) | null = null
 
 // Cliente GraphQL: toda query/mutation e um POST no mesmo endpoint
 const gql = async <T = any>(query: string, variables: Record<string, unknown> = {}): Promise<T> => {
@@ -79,20 +92,30 @@ const atualizarPedido = (pedido: Pedido) => {
   else pedidos.value.push(pedido)
 }
 
-const conectarSSE = () => {
-  eventos = new EventSource(`${API_BASE_URL}/eventos`)
-  eventos.onopen = () => (conectado.value = true)
-  eventos.onerror = () => (conectado.value = false)
-  eventos.addEventListener('pedido', (e) => {
-    // O SSE ainda envia o formato antigo (url_pagamento); sera trocado por GraphQL Subscription
-    const { url_pagamento, ...resto } = JSON.parse((e as MessageEvent).data)
-    const pedido: Pedido = { ...resto, urlPagamento: url_pagamento }
-    atualizarPedido(pedido)
-    mensagem.value = `Pedido #${pedido.id}: ${pedido.status}`
-    // Ao receber a URL do checkout, abre o pagamento em nova aba
-    if (pedido.urlPagamento && !abertos.has(pedido.id)) abrirPagamento(pedido)
-    carregarProdutos()
-  })
+const assinarPedidos = () => {
+  cancelarPedidos = wsClient.subscribe<{ pedidos: Pedido }>(
+    { query: `subscription { pedidos { ${PEDIDO_FIELDS} } }` },
+    {
+      next: ({ data, errors }) => {
+        if (errors?.length) {
+          mensagem.value = `Erro na subscription: ${errors.map((e) => e.message).join('; ')}`
+          return
+        }
+        if (!data) return
+        const pedido = data.pedidos
+        atualizarPedido(pedido)
+        mensagem.value = `Pedido #${pedido.id}: ${pedido.status}`
+        // Ao receber a URL do checkout, abre o pagamento em nova aba
+        if (pedido.urlPagamento && !abertos.has(pedido.id)) abrirPagamento(pedido)
+        carregarProdutos()
+      },
+      error: (err) => {
+        conectado.value = false
+        console.error('Subscription de pedidos falhou', err)
+      },
+      complete: () => {},
+    },
+  )
 }
 
 const interesse = async (acao: 'registrar' | 'cancelar') => {
@@ -115,7 +138,7 @@ const interesse = async (acao: 'registrar' | 'cancelar') => {
 }
 
 onMounted(async () => {
-  conectarSSE()
+  assinarPedidos()
   carregarProdutos()
   try {
     // Uma unica query traz o estado inicial da tela
@@ -130,14 +153,17 @@ onMounted(async () => {
   }
 })
 
-onUnmounted(() => eventos?.close())
+onUnmounted(() => {
+  cancelarPedidos?.()
+  wsClient.dispose()
+})
 </script>
 
 <template>
   <div class="loja">
     <h1>E-commerce</h1>
     <p class="status">
-      SSE: {{ conectado ? 'conectado' : 'desconectado' }}
+      Tempo real (GraphQL WS): {{ conectado ? 'conectado' : 'desconectado' }}
       <span v-if="mensagem"> | {{ mensagem }}</span>
     </p>
 

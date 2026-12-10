@@ -2,6 +2,7 @@
 import pika
 import json
 import asyncio
+from typing import AsyncGenerator
 from threading import Thread, Lock
 from contextlib import asynccontextmanager
 import os
@@ -10,7 +11,6 @@ import requests
 import strawberry
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.sse import EventSourceResponse, ServerSentEvent
 from strawberry.fastapi import GraphQLRouter
 
 from key_manager.generate_keys import KeyManager
@@ -78,7 +78,7 @@ class Principal:
         self.pedidos = {}
         self.pedidos_lock = Lock()
 
-        self.fila_sse = None
+        self.assinantes_pedidos: set[asyncio.Queue] = set()
 
         self.connection = pika.BlockingConnection(
             pika.ConnectionParameters(host='localhost', heartbeat=0))
@@ -199,22 +199,22 @@ class Principal:
         with self.pedidos_lock:
             return [dict(p) for p in self.pedidos.values()]
 
-    # SSE
+    # GraphQL Subscription (broadcast)
 
     def notify(self, pedido):
         self.loop.call_soon_threadsafe(self.dispatch, pedido)
 
     def dispatch(self, pedido):
-        if self.fila_sse is not None:
-            self.fila_sse.put_nowait(pedido)
+        for fila in self.assinantes_pedidos:
+            fila.put_nowait(dict(pedido))
 
     def subscribe(self):
-        self.fila_sse = asyncio.Queue()
-        return self.fila_sse
+        fila = asyncio.Queue()
+        self.assinantes_pedidos.add(fila)
+        return fila
 
-    def unsubscribe(self, queue):
-        if self.fila_sse is queue:
-            self.fila_sse = None
+    def unsubscribe(self, fila):
+        self.assinantes_pedidos.discard(fila)
 
     # RABITMQ
 
@@ -327,7 +327,20 @@ class Mutation:
         return True
 
 
-schema = strawberry.Schema(query=Query, mutation=Mutation)
+@strawberry.type
+class Subscription:
+    @strawberry.subscription(description="Notifica cada mudanca de estado dos pedidos")
+    async def pedidos(self) -> AsyncGenerator[Pedido, None]:
+        fila = principal.subscribe()
+        try:
+            while True:
+                pedido = await fila.get()
+                yield Pedido(**pedido)
+        finally:
+            principal.unsubscribe(fila)
+
+
+schema = strawberry.Schema(query=Query, mutation=Mutation, subscription=Subscription)
 
 app = FastAPI(lifespan=lifespan)
 
@@ -341,14 +354,3 @@ app.add_middleware(
 
 app.include_router(GraphQLRouter(schema), prefix="/graphql")
 
-
-# SSE: substituido por GraphQL Subscription no item 4
-@app.get("/eventos", response_class=EventSourceResponse)
-async def eventos():
-    queue = principal.subscribe()
-    try:
-        while True:
-            pedido = await queue.get()
-            yield ServerSentEvent(data=pedido, event="pedido")
-    finally:
-        principal.unsubscribe(queue)
